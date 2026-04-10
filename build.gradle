@@ -1,0 +1,380 @@
+plugins {
+    id 'cpp-application'
+}
+def THIS_VERSION = '1.0.2'
+// Load project properties from project.ini
+def loadPropertiesFromIni(File iniFile) {
+    def props = new Properties()
+    iniFile.withInputStream { stream ->
+        props.load(stream)
+    }
+    return props
+}
+// Define properties file
+def iniFile = file("${projectDir}/project.ini")
+def projectProps = iniFile.exists() ? loadPropertiesFromIni(iniFile) : [:]
+
+// Define project variables from the loaded properties
+def PRJ = projectProps['PRJ'] ?: 'prj'
+def SRC = projectProps['SRC'] ?: 'src'
+def BUILD = projectProps['BUILD'] ?: 'target'
+def VERSION = projectProps['VERSION'] ?: '1.0'
+def AUTHOR = projectProps['AUTHOR'] ?: 'july.wong@gmail.com'
+def REQUIRED_PACKAGES = projectProps['REQUIRED_PACKAGES'] ?: ''
+def AVOIDED_PACKAGES = projectProps['AVOIDED_PACKAGES'] ?: ''
+def LIB_VERSIONS = (projectProps['LIB_VERSIONS'] ?: 'gtk+-3.0 webkit2gtk-4.1').split(' ')
+def SRC_C = "${SRC}/main/c"
+def SRC_CPP = "${SRC}/main/cpp"
+def BUILD_DEBUG = "${BUILD}/debug"
+// Check for main.cpp in the SRC_CPP folder
+def mainCppFile = file("${SRC_CPP}/main.cpp")
+
+// Function to execute a shell command and return the output
+def runCommand(String command) {
+    def process = command.execute()
+    process.waitFor()
+    return process.text.trim()
+}
+
+// Fetch compiler and linker args using pkg-config
+def pkgConfigOutput = runCommand("pkg-config --cflags --libs ${LIB_VERSIONS.join(' ')}")
+def gccCompilerArgs = ["-x", "c", "-std=c11"] + pkgConfigOutput.split(/ /).findAll { it.startsWith('-I') } + ["-pthread"]
+def gppCompilerArgs = ["-x", "c++", "-std=c++14"] + pkgConfigOutput.split(/ /).findAll { it.startsWith('-I') } + ["-pthread"]
+
+def gccLinkerArgs = ["-Wl,--export-dynamic"] + pkgConfigOutput.split(/ /).findAll { it.startsWith('-l') } + ["-pthread"]
+def gppLinkerArgs = ["-Wl,--export-dynamic"] + pkgConfigOutput.split(/ /).findAll { it.startsWith('-l') } + ["-pthread"]
+
+// Application configuration
+application {
+    binaries.configureEach {
+        def compileTask = compileTask.get()
+
+        if (mainCppFile.exists()){
+            compileTask.source.from fileTree(dir: SRC_CPP, include: "**/*.cpp")
+            // Set compiler arguments based on the detected source type
+            compileTask.compilerArgs = gppCompilerArgs
+        } else {
+            compileTask.source.from fileTree(dir: SRC_C, include: "**/*.c")
+            compileTask.compilerArgs = gccCompilerArgs
+        }
+
+        def linkTask = linkTask.get()
+        if (mainCppFile.exists()) {
+            linkTask.linkerArgs = gppLinkerArgs
+        } else {
+            linkTask.linkerArgs = gccLinkerArgs
+        }
+
+        // Create output directory if it doesn't exist
+        def buildDebugDir = file(BUILD_DEBUG)
+        if (!buildDebugDir.exists()) {
+            buildDebugDir.mkdirs()
+            println "Created directory: ${BUILD_DEBUG}"
+        }
+
+        // Set the output binary name
+        linkTask.linkerArgs.addAll(['-o', "${BUILD_DEBUG}/${PRJ}"])
+    }
+}
+
+task scriptVersion {
+    println "Script Version: ${THIS_VERSION}"
+}
+
+// Task to install required packages
+task installDependencies {
+    def scriptFile = file("${projectDir}/project.sh")
+    doLast {
+        // Check if project.sh exists; if not, create it
+        if (!scriptFile.exists()) {
+            // Join LIB_VERSIONS into a space-separated string for LIBS
+            def libs = LIB_VERSIONS.join(' ')
+
+            scriptFile.text = """#!/bin/sh
+
+export PRJ=${PRJ}
+export SRC=${SRC}
+export SRC_C=\$SRC/main/c
+export SRC_CPP=\$SRC/main/cpp
+export BUILD=${BUILD}
+export BUILD_DEBUG=\$BUILD/exe/debug
+# Variable name LIB reserved for ./configure 
+export REQUIRED_LIBS="${libs}"
+
+# Array of prerequisite packages
+REQUIRED_PACKAGES="${REQUIRED_PACKAGES}"
+
+# Array of avoided packages
+AVOIDED_PACKAGES="${AVOIDED_PACKAGES}"
+
+apt_install() {
+  RESULT=\$(apt list --installed 2>&1 | grep "\$2")
+  if [ -z "\$RESULT" ]; then 
+    if [ -z "\$1" ]; then
+      sudo apt update
+    fi
+    sudo apt install -y -qq "\$2"
+    echo "1"
+  else 
+    echo "\$1"
+  fi 
+}
+
+apt_uninstall() {
+  if apt list --installed 2>&1 | grep -q "\$1"; then 
+    sudo apt purge --autoremove -y -qq "\$1"
+  fi 
+}
+
+install() {
+  UPD=0
+  echo "\$REQUIRED_PACKAGES" | tr ' ' '\\n' | while read -r package; do
+    if [ ! -z "\$package" ]; then
+      UPD=\$(apt_install \$UPD "\$package")
+    fi
+  done
+
+  echo "\$AVOIDED_PACKAGES" | tr ' ' '\\n' | while read -r package; do
+    if [ ! -z "\$package" ]; then
+      apt_uninstall "\$package"
+    fi
+  done
+}
+
+install
+"""
+            scriptFile.setExecutable(true) // Make it executable
+        }
+
+        // Execute the script
+        providers.exec { spec ->
+            spec.commandLine 'bash', scriptFile.absolutePath
+        }.result.get()
+    }
+    outputs.file(scriptFile)
+}
+
+// Task to generate configure.ac
+task generateConfigureAc {
+    doLast {
+        def configureFile = file("${projectDir}/configure.ac")
+
+        // Check if any LIB_VERSIONS contains "gtk"
+        boolean hasGTK = LIB_VERSIONS.any { it.contains('gtk') }
+        def pkgCheckModulesLine
+        def acProg
+        def acSubstLines = []
+
+        if (hasGTK) {
+            pkgCheckModulesLine = "PKG_CHECK_MODULES([GTK], [${LIB_VERSIONS.join(' ')}])"
+            acSubstLines << "AC_SUBST([GTK_CFLAGS])"
+            acSubstLines << "AC_SUBST([GTK_LIBS])"
+        } else {
+            pkgCheckModulesLine = "PKG_CHECK_MODULES([${LIB_VERSIONS.join(' ')}])"
+        }
+
+        if (mainCppFile.exists()){
+            acProg="AC_PROG_CXX"
+        } else {
+            acProg="AC_PROG_CC"
+        }
+        // Create the configure.ac content
+        configureFile.text = """\
+AC_INIT([${PRJ}], [${VERSION}], [${AUTHOR}])
+AM_INIT_AUTOMAKE([-Wall -Werror foreign subdir-objects])
+${acProg}
+${pkgCheckModulesLine}
+${acSubstLines.join('\n')}
+AC_CONFIG_FILES([Makefile])
+AC_OUTPUT
+"""
+
+        println "Generated configure.ac"
+    }
+}
+
+// Task to generate Makefile.am
+task generateMakefileAm {
+    doLast {
+        def makefileFile = file("${projectDir}/Makefile.am")
+
+        // Convert hyphens in PRJ to underscores for variable names
+        def prjUnderscored = PRJ.replace('-', '_')
+
+        // Check if any LIB_VERSIONS contains "gtk"
+        boolean hasGTK = LIB_VERSIONS.any { it.contains('gtk') }
+        def sourceFiles
+        def sourceFilePaths
+        // Gather all source files in the SRC_C directory, excluding main.c
+        if (mainCppFile.exists()){
+            sourceFiles = fileTree(dir: SRC_CPP, include: '**/*.cpp').files
+            sourceFilePaths = sourceFiles.collect { "${SRC_CPP}/${it.name}" }.join(' ')
+        } else {
+            sourceFiles = fileTree(dir: SRC_C, include: '**/*.c').files
+            sourceFilePaths = sourceFiles.collect { "${SRC_C}/${it.name}" }.join(' ')
+        }
+        // Create the Makefile.am content
+        def makefileContent = """\
+bin_PROGRAMS = ${PRJ}
+${prjUnderscored}_SOURCES = ${sourceFilePaths}
+"""
+        if (hasGTK) {
+            if (mainCppFile.exists()){
+                makefileContent += "${prjUnderscored}_CXXFLAGS = \$(GTK_CFLAGS)\n"
+            } else {
+                makefileContent += "${prjUnderscored}_CFLAGS = \$(GTK_CFLAGS)\n"
+            }
+            makefileContent += "${prjUnderscored}_LDADD = \$(GTK_LIBS)\n"
+        }
+
+        def sourceFilePaths2 = sourceFiles.collect { "${it.name}" }.join(' ')
+        // Prepare makefileContent2 for additional sources
+        def makefileContent2 = """\
+${prjUnderscored}_SOURCES += ${sourceFilePaths2}
+"""
+        // Write the content to the respective Makefile.am files
+        makefileFile.text = makefileContent
+        // Print messages indicating successful generation
+        println "Generated ./Makefile.am"
+
+        def makefileFile2
+        if (mainCppFile.exists()){
+            makefileFile2 = file("${SRC_CPP}/Makefile.am")
+            println "Generated ${SRC_CPP}/Makefile.am"
+        } else {
+            makefileFile2 = file("${SRC_C}/Makefile.am")
+            println "Generated ${SRC_C}/Makefile.am"
+        }
+        makefileFile2.text = makefileContent2
+        
+    }
+}
+
+// Task to perform traditional make process
+task make {
+    dependsOn scriptVersion
+    dependsOn generateConfigureAc
+    dependsOn generateMakefileAm
+    doLast {
+        // Create the BUILD_DEBUG directory if it doesn't exist
+        def buildDebugDir = file(BUILD_DEBUG)
+        if (!buildDebugDir.exists()) {
+            buildDebugDir.mkdirs()
+            println "Created directory: ${BUILD_DEBUG}"
+        }
+
+        // Run autoreconf --install
+        println "running: autoreconf --install"
+        runCommand("autoreconf --install")
+
+        // Run ./configure
+        println "running: ./configure"
+        runCommand("./configure")
+
+        // Run make
+        println "running: make"
+        runCommand("make")
+
+        // Move generated files to the BUILD_DEBUG folder
+        def srcFile = file(PRJ)
+        if (srcFile.exists()) {
+            def destFile = file("${BUILD_DEBUG}/${PRJ}")
+            srcFile.renameTo(destFile)
+        }
+        println "Done. Please execute: ${BUILD_DEBUG}/${PRJ}"
+    }
+}
+
+// Clean task
+tasks.named('clean') {
+    dependsOn scriptVersion
+    doLast {
+        // Additional clean logic if needed
+        println "Cleaning up additional generated files..."
+        def filesToDelete
+        if (mainCppFile.exists()){
+            // List of files and directories to clean
+            filesToDelete = [
+                file("Makefile"),
+                file("configure"),
+                file("${projectDir}/autom4te.cache"),
+                file("aclocal.m4"),
+                file("config.log"),
+                file("config.status"),
+                file("Makefile.in"),
+                file("install-sh"),
+                file("compile"),
+                file("configure~"),
+                file("depcomp"),
+                file("missing"),
+                file("configure.ac"),
+                file("Makefile.am"),
+                file("${SRC_CPP}/.deps"),
+                file("${SRC_CPP}/Makefile.am"),
+                file("${SRC_CPP}/.dirstamp")
+            ]
+        } else {
+        // List of files and directories to clean
+            filesToDelete = [
+                file("Makefile"),
+                file("configure"),
+                file("${projectDir}/autom4te.cache"),
+                file("aclocal.m4"),
+                file("config.log"),
+                file("config.status"),
+                file("Makefile.in"),
+                file("install-sh"),
+                file("compile"),
+                file("configure~"),
+                file("depcomp"),
+                file("missing"),
+                file("configure.ac"),
+                file("Makefile.am"),
+                file("${SRC_C}/.deps"),
+                file("${SRC_C}/Makefile.am"),
+                file("${SRC_C}/.dirstamp")
+            ]
+        }
+        // Delete the specified files and directories
+        filesToDelete.each { fileToDelete ->
+            if (fileToDelete.exists()) {
+                if (fileToDelete.isDirectory()) {
+                    fileToDelete.deleteDir()
+                    println "Deleted directory: ${fileToDelete}"
+                } else {
+                    fileToDelete.delete()
+                    println "Deleted file: ${fileToDelete}"
+                }
+            }
+        }
+
+        // Clean up object files in source directory
+        fileTree(dir: SRC_C, include: '**/*.o').each { file ->
+            if (file.exists()) {
+                file.delete()
+                println "Deleted file: ${file}"
+            }
+        }
+
+        // Clean up build directory
+        def buildDir = file(BUILD)
+        if (buildDir.exists()) {
+            buildDir.deleteDir()
+            println "Deleted directory: ${buildDir}"
+        }
+
+        println "Cleanup completed."
+    }
+}
+
+// Ensure dependencies are installed before building
+tasks.named('assemble') {
+    dependsOn scriptVersion
+    dependsOn installDependencies
+}
+
+// Custom run task
+tasks.register('run', Exec) {
+    dependsOn scriptVersion
+    commandLine file("${BUILD_DEBUG}/${PRJ}").absolutePath
+}

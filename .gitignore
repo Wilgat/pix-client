@@ -1,0 +1,25 @@
+# Ignore build artifacts
+build/
+pix-client
+
+# Ignore Makefile and configure script
+Makefile
+configure
+
+# Ignore automake cache and auxiliary files
+autom4te.cache/
+aclocal.m4
+config.log
+config.status
+Makefile.in
+install-sh
+compile
+configure~
+depcomp
+missing
+src/main/c/.deps/
+src/main/c/.dirstamp
+src/main/c/*.o
+
+# Ignore Gradle files
+.gradle/
