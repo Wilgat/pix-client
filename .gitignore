@@ -1,5 +1,6 @@
 # Ignore build artifacts
 build/
+target/
 pix-client
 
 # Ignore Makefile and configure script
